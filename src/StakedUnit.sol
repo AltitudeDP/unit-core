@@ -8,6 +8,8 @@ import {ERC20Wrapper} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20
 contract StakedUnit is ERC20Wrapper {
     using SafeERC20 for IERC20;
 
+    error NonTransferable();
+
     constructor(IERC20 underlyingToken) ERC20("Staked unitUSD", "sunitUSD") ERC20Wrapper(underlyingToken) {}
 
     function asset() external view returns (address) {
@@ -25,5 +27,10 @@ contract StakedUnit is ERC20Wrapper {
         _burn(owner, amount);
         SafeERC20.safeTransfer(underlying(), receiver, amount);
         return true;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) revert NonTransferable();
+        super._update(from, to, value);
     }
 }

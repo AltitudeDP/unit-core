@@ -126,7 +126,7 @@ contract ForkMainnetTest is Test {
         assertEq(sUNIT.totalSupply(), 0);
     }
 
-    function testWrapperTransferable() public {
+    function testWrapperNonTransferable() public {
         vm.prank(admin);
         UNIT.mint(userA, 100e6);
 
@@ -134,23 +134,21 @@ contract ForkMainnetTest is Test {
         UNIT.approve(address(sUNIT), 100e6);
         sUNIT.deposit(100e6, userA);
 
-        // 0-value transfer is permitted for ERC20 compatibility
-        bool success = sUNIT.transfer(userB, 0);
-        assertTrue(success);
+        vm.expectRevert(StakedUnit.NonTransferable.selector);
+        sUNIT.transfer(userB, 0);
 
-        // Direct transfer works as standard ERC20
+        vm.expectRevert(StakedUnit.NonTransferable.selector);
         sUNIT.transfer(userB, 10e6);
-        assertEq(sUNIT.balanceOf(userB), 10e6);
-        assertEq(sUNIT.balanceOf(userA), 90e6);
 
-        // transferFrom also works
         sUNIT.approve(userB, 10e6);
         vm.stopPrank();
 
         vm.prank(userB);
+        vm.expectRevert(StakedUnit.NonTransferable.selector);
         sUNIT.transferFrom(userA, userB, 10e6);
-        assertEq(sUNIT.balanceOf(userB), 20e6);
-        assertEq(sUNIT.balanceOf(userA), 80e6);
+        assertEq(sUNIT.balanceOf(userB), 0);
+        assertEq(sUNIT.balanceOf(userA), 100e6);
+        assertEq(sUNIT.allowance(userA, userB), 10e6);
     }
 
     function testVaultMultipleHolders() public {
@@ -793,9 +791,7 @@ contract ForkMainnetTest is Test {
 
         // Non-admin cannot pause
         vm.expectRevert(
-            abi.encodeWithSelector(
-                IAccessControl.AccessControlUnauthorizedAccount.selector, userA, adminRole
-            )
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, userA, adminRole)
         );
         vm.prank(userA);
         minter2.pause();
@@ -823,9 +819,7 @@ contract ForkMainnetTest is Test {
 
         // Non-admin cannot unpause
         vm.expectRevert(
-            abi.encodeWithSelector(
-                IAccessControl.AccessControlUnauthorizedAccount.selector, userA, adminRole
-            )
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, userA, adminRole)
         );
         vm.prank(userA);
         minter2.unpause();
