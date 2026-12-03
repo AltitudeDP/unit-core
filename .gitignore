@@ -20,3 +20,7 @@ docs/
 !.env.example
 
 .DS_Store
+node_modules/
+deployments/nile.json
+deployments/nile.json.tmp
+deployments/nile-redeem-fix.json*
