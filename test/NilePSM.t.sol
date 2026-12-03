@@ -3,13 +3,16 @@ pragma solidity 0.8.27;
 
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {NilePSM, NileUSDD} from "../scripts/nile/NileDependencies.sol";
+import {NilePSM, NileUSDD} from "./NileDependencies.sol";
 import {MockTRONUSDT} from "./MockTRONUSDT.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 
 contract NoTransferUSDT is ERC20 {
     constructor() ERC20("Broken", "BAD") {}
-    function transfer(address, uint256) public pure override returns (bool) { return false; }
+
+    function transfer(address, uint256) public pure override returns (bool) {
+        return false;
+    }
 }
 
 contract NilePSMTest is Test {
@@ -23,6 +26,7 @@ contract NilePSMTest is Test {
         psm.buyGem(address(this), 50e6);
         assertEq(usdd.balanceOf(address(this)), 50e18);
     }
+
     function testRedeemFalseReturnUSDT() public {
         MockTRONUSDT gem = new MockTRONUSDT();
         NileUSDD usdd = new NileUSDD();

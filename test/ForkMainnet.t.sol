@@ -791,9 +791,7 @@ contract ForkMainnetTest is Test {
 
         // Non-admin cannot pause
         vm.expectRevert(
-            abi.encodeWithSelector(
-                IAccessControl.AccessControlUnauthorizedAccount.selector, userA, adminRole
-            )
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, userA, adminRole)
         );
         vm.prank(userA);
         minter2.pause();
@@ -821,9 +819,7 @@ contract ForkMainnetTest is Test {
 
         // Non-admin cannot unpause
         vm.expectRevert(
-            abi.encodeWithSelector(
-                IAccessControl.AccessControlUnauthorizedAccount.selector, userA, adminRole
-            )
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, userA, adminRole)
         );
         vm.prank(userA);
         minter2.unpause();
