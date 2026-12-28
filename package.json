@@ -1,0 +1,36 @@
+{
+  "name": "unit-core-deployment",
+  "private": true,
+  "engines": {
+    "node": "^22.24.0 || ^24.24.0 || >=26.15.1"
+  },
+  "overrides": {
+    "solc": {
+      "tmp": "0.2.7"
+    },
+    "tronweb": {
+      "semver": "7.8.6",
+      "ethers": {
+        "ws": "8.23.0"
+      }
+    }
+  },
+  "scripts": {
+    "nile:plan": "node scripts/deploy-proxies.cjs nile",
+    "nile:deploy": "node scripts/deploy-proxies.cjs nile --broadcast",
+    "mainnet:plan": "node scripts/deploy-proxies.cjs mainnet",
+    "mainnet:deploy": "node scripts/deploy-proxies.cjs mainnet --broadcast",
+    "test:upgrades": "node --test test/upgrade-tooling.test.cjs",
+    "proxy:check": "node scripts/proxy-release.cjs",
+    "proxy:prepare": "node scripts/prepare-upgrade.cjs"
+  },
+  "dependencies": {
+    "@openzeppelin/contracts": "5.0.2",
+    "@openzeppelin/contracts-upgradeable": "5.0.2",
+    "@openzeppelin/upgrades-core": "1.44.2",
+    "dotenv": "16.6.1",
+    "ethers": "6.18.0",
+    "solc": "0.8.27",
+    "tronweb": "6.5.3"
+  }
+}

@@ -3,9 +3,19 @@ pragma solidity 0.8.27;
 
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {
+    ITransparentUpgradeableProxy,
+    TransparentUpgradeableProxy
+} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import {ReentrancyGuardUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/ReentrancyGuardUpgradeable.sol";
 import {Unit} from "../src/Unit.sol";
 import {StakedUnit} from "../src/StakedUnit.sol";
-import {Minter2, IPSM, ICErc20, IMultiMerkleDistributor} from "../src/Minter2.sol";
+import {Minter2} from "../src/Minter2.sol";
+import {IPSM} from "../src/interfaces/IPSM.sol";
+import {ICErc20, IMultiMerkleDistributor} from "../src/interfaces/IJustLend.sol";
 import {MockTRONUSDT} from "./MockTRONUSDT.sol";
 import {MockUSDD} from "./MockUSDD.sol";
 import {MockPSM} from "./MockPSM.sol";
@@ -13,14 +23,19 @@ import {MockjUSDD} from "./MockjUSDD.sol";
 import {CumulativeMerkleDrop} from "../src/CumulativeMerkleDrop.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
+import {
+    IAccessControlDefaultAdminRules
+} from "@openzeppelin/contracts/access/extensions/IAccessControlDefaultAdminRules.sol";
 
-contract ForkMainnetTest is Test {
+contract ProxyIntegrationTest is Test {
     event RewardsDistributed(address indexed distributor, uint256 claimedUSDD, uint256 mintedUNIT);
     // Real mainnet addresses
     address constant USDT_ADDR = 0xa614f803B6FD780986A42c78Ec9c7f77e6DeD13C;
     address constant USDD_ADDR = 0xE91A7411e56Ce79E83570570f49B9FC35B7727c5;
     address constant PSM_ADDR = 0x1113AE08A16489A7B76f2Ccc52290ab54E2783d8;
     address constant jUSDD_ADDR = 0x65c9feDE72Ba73CD1B0DCA2A974C070153dC6FCB;
+    bytes32 private constant ADMIN_SLOT = 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
+    bytes32 private constant IMPLEMENTATION_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
 
     MockTRONUSDT usdt;
     Unit UNIT;
@@ -67,21 +82,32 @@ contract ForkMainnetTest is Test {
         psm.initialize(IERC20(USDT_ADDR), usdd);
         jUSDD.initialize(IERC20(USDD_ADDR));
 
-        // Deploy production contracts
-        UNIT = new Unit(admin);
-        sUNIT = new StakedUnit(UNIT);
+        MockMultiMerkleDistributor rewards = new MockMultiMerkleDistributor(usdd);
 
-        vm.startPrank(admin);
-        distributor = new CumulativeMerkleDrop(UNIT, bytes32(0));
-        minter2 = new Minter2(admin, UNIT, sUNIT);
+        // Use the production proxy entry points. The deployer and owner are distinct.
+        UNIT = Unit(_deployProxy(address(new Unit()), abi.encodeCall(Unit.initialize, (admin))));
+        sUNIT = StakedUnit(_deployProxy(address(new StakedUnit()), abi.encodeCall(StakedUnit.initialize, (UNIT))));
+        distributor = CumulativeMerkleDrop(
+            _deployProxy(
+                address(new CumulativeMerkleDrop()),
+                abi.encodeCall(CumulativeMerkleDrop.initialize, (admin, UNIT, bytes32(0)))
+            )
+        );
+        minter2 = Minter2(
+            payable(_deployProxy(
+                    address(new Minter2()),
+                    abi.encodeCall(Minter2.initialize, (admin, UNIT, sUNIT, _integrations(address(rewards))))
+                ))
+        );
 
         // Setup access control roles
+        vm.startPrank(admin);
         UNIT.grantRole(UNIT.MINTER_ROLE(), admin);
-        UNIT.grantRole(UNIT.MINTER_ROLE(), address(sUNIT));
         UNIT.grantRole(UNIT.MINTER_ROLE(), address(minter2));
 
         minter2.grantRole(minter2.SIGNER_ROLE(), signer);
         minter2.grantRole(minter2.DISTRIBUTOR_ROLE(), address(distributor));
+        minter2.grantRole(minter2.KEEPER_ROLE(), admin);
         vm.stopPrank();
 
         // Calculate EIP-712 domain separator (version "3")
@@ -96,8 +122,16 @@ contract ForkMainnetTest is Test {
         );
     }
 
+    function _deployProxy(address implementation, bytes memory data) private returns (address) {
+        return address(new TransparentUpgradeableProxy(implementation, admin, data));
+    }
+
+    function _integrations(address rewards) private view returns (Minter2.Integrations memory) {
+        return Minter2.Integrations(usdt, usdd, IPSM(address(psm)), ICErc20(address(jUSDD)), rewards);
+    }
+
     /* =========================================================================
-       1. VAULT (ERC-4626 / STAKEDUNIT) TESTS
+       1. STAKED UNIT WRAPPER TESTS
        ========================================================================= */
 
     function testVaultDepositAndWithdrawNoYield() public {
@@ -650,9 +684,6 @@ contract ForkMainnetTest is Test {
     }
 
     function testMinter2ClaimAndDistributeRewardsAtomic() public {
-        MockMultiMerkleDistributor mockDistributorTemplate = new MockMultiMerkleDistributor(IERC20(address(usdd)));
-        vm.etch(minter2.JUSTLEND_DISTRIBUTOR(), address(mockDistributorTemplate).code);
-
         usdd.mint(minter2.JUSTLEND_DISTRIBUTOR(), 500e18);
 
         uint256[] memory amounts = new uint256[](2);
@@ -700,13 +731,34 @@ contract ForkMainnetTest is Test {
         assertEq(usdd.balanceOf(userA), 10e18);
     }
 
-    function testInvalidIntegrationConstructor() public {
-        Unit otherUnit = new Unit(admin);
+    function testInvalidIntegrationInitializer() public {
+        Unit otherUnit = Unit(_deployProxy(address(new Unit()), abi.encodeCall(Unit.initialize, (admin))));
+        address implementation = address(new Minter2());
+        Minter2.Integrations memory integrations = _integrations(minter2.JUSTLEND_DISTRIBUTOR());
         vm.expectRevert(Minter2.InvalidIntegration.selector);
-        new Minter2(admin, otherUnit, sUNIT);
+        _deployProxy(implementation, abi.encodeCall(Minter2.initialize, (admin, otherUnit, sUNIT, integrations)));
 
         vm.expectRevert(Minter2.ZeroAddress.selector);
-        new Minter2(address(0), UNIT, sUNIT);
+        _deployProxy(implementation, abi.encodeCall(Minter2.initialize, (address(0), UNIT, sUNIT, integrations)));
+
+        integrations.psm = IPSM(userB);
+        vm.expectRevert(Minter2.InvalidIntegration.selector);
+        _deployProxy(implementation, abi.encodeCall(Minter2.initialize, (admin, UNIT, sUNIT, integrations)));
+    }
+
+    function testApplicationStateUsesDeclaredERC7201Slots() public view {
+        uint256 minterSlot = uint256(_namespaceSlot("unit.storage.Minter2"));
+        assertEq(vm.load(address(minter2), bytes32(minterSlot)), bytes32(uint256(uint160(address(UNIT)))));
+        assertEq(vm.load(address(minter2), bytes32(minterSlot + 1)), bytes32(uint256(uint160(address(sUNIT)))));
+        assertEq(vm.load(address(minter2), bytes32(minterSlot + 2)), bytes32(uint256(uint160(address(usdt)))));
+        assertEq(
+            vm.load(address(distributor), _namespaceSlot("unit.storage.CumulativeMerkleDrop")),
+            bytes32(uint256(uint160(address(UNIT))))
+        );
+    }
+
+    function _namespaceSlot(string memory name) private pure returns (bytes32) {
+        return keccak256(abi.encode(uint256(keccak256(bytes(name))) - 1)) & ~bytes32(uint256(0xff));
     }
 
     function testMinter2ReceiveNativeTRX() public {
@@ -835,34 +887,116 @@ contract ForkMainnetTest is Test {
         assertEq(UNIT.balanceOf(userA), 100e6);
     }
 
-    function testCannotRenounceAdminRole() public {
-        bytes32 adminRole = UNIT.DEFAULT_ADMIN_ROLE();
+    function testProtocolAdminRotationRevokesOldAccessAndKeepsUpgradeOwner() public {
+        assertEq(UNIT.defaultAdminDelay(), 0);
+        assertEq(minter2.defaultAdminDelay(), 0);
+        bytes32 adminRole = bytes32(0);
+        vm.expectRevert(IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminRules.selector);
+        vm.prank(admin);
+        UNIT.grantRole(adminRole, userB);
+        vm.expectRevert(IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminRules.selector);
+        vm.prank(admin);
+        minter2.grantRole(adminRole, userB);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAccessControlDefaultAdminRules.AccessControlInvalidDefaultAdmin.selector, address(0)
+            )
+        );
+        vm.prank(admin);
+        minter2.beginDefaultAdminTransfer(address(0));
+
+        vm.startPrank(admin);
+        UNIT.beginDefaultAdminTransfer(userB);
+        minter2.beginDefaultAdminTransfer(userB);
+        vm.stopPrank();
+        (, uint48 schedule) = minter2.pendingDefaultAdmin();
+        assertEq(schedule, block.timestamp);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminDelay.selector, schedule
+            )
+        );
+        vm.prank(userB);
+        minter2.acceptDefaultAdminTransfer();
+
+        // OpenZeppelin requires acceptance at a later timestamp even with a zero delay.
+        vm.warp(block.timestamp + 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControlDefaultAdminRules.AccessControlInvalidDefaultAdmin.selector, userA)
+        );
+        vm.prank(userA);
+        UNIT.acceptDefaultAdminTransfer();
+
+        vm.startPrank(userB);
+        UNIT.acceptDefaultAdminTransfer();
+        minter2.acceptDefaultAdminTransfer();
+        minter2.revokeRole(minter2.KEEPER_ROLE(), admin);
+        minter2.pause();
+        vm.stopPrank();
+
+        assertEq(UNIT.defaultAdmin(), userB);
+        assertEq(minter2.defaultAdmin(), userB);
+        assertFalse(UNIT.hasRole(adminRole, admin));
+        assertFalse(minter2.hasRole(adminRole, admin));
+        assertEq(_proxyAdmin(address(UNIT)).owner(), admin);
+        assertEq(_proxyAdmin(address(minter2)).owner(), admin);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, admin, adminRole)
+        );
+        vm.prank(admin);
+        minter2.unpause();
+
         bytes32 minterRole = UNIT.MINTER_ROLE();
-
-        // UNIT admin renouncement reverts
-        vm.expectRevert(Unit.CannotRenounceAdmin.selector);
-        vm.prank(admin);
-        UNIT.renounceRole(adminRole, admin);
-
-        // UNIT admin revocation reverts
-        vm.expectRevert(Unit.CannotRenounceAdmin.selector);
-        vm.prank(admin);
-        UNIT.revokeRole(adminRole, admin);
-
-        // Minter2 admin renouncement reverts
-        vm.expectRevert(Minter2.CannotRenounceAdmin.selector);
-        vm.prank(admin);
-        minter2.renounceRole(adminRole, admin);
-
-        // Minter2 admin revocation reverts
-        vm.expectRevert(Minter2.CannotRenounceAdmin.selector);
-        vm.prank(admin);
-        minter2.revokeRole(adminRole, admin);
-
-        // Non-admin roles CAN be renounced
         vm.prank(admin);
         UNIT.renounceRole(minterRole, admin);
         assertFalse(UNIT.hasRole(minterRole, admin));
+    }
+
+    function testMintAndRedeemRollBackWhenWrapperReturnsFalse() public {
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory mintSignature = _permit(minter2.MINT_TYPEHASH(), 100e6, true, 0, deadline);
+        usdt.mint(userA, 100e6);
+        vm.prank(userA);
+        usdt.approve(address(minter2), 100e6);
+
+        vm.mockCall(address(sUNIT), abi.encodeCall(StakedUnit.deposit, (100e6, userA)), abi.encode(false));
+        vm.expectRevert(Minter2.OperationFailed.selector);
+        vm.prank(userA);
+        minter2.mint(100e6, true, 100e6, deadline, mintSignature);
+        assertEq(usdt.balanceOf(userA), 100e6);
+        assertEq(UNIT.totalSupply(), 0);
+        assertEq(jUSDD.balanceOf(address(minter2)), 0);
+        assertEq(minter2.nonces(userA), 0);
+        vm.clearMockedCalls();
+
+        vm.prank(userA);
+        minter2.mint(100e6, true, 100e6, deadline, mintSignature);
+        vm.prank(userA);
+        sUNIT.approve(address(minter2), 40e6);
+        bytes memory redeemSignature = _permit(minter2.REDEEM_TYPEHASH(), 40e6, true, 1, deadline);
+        vm.mockCall(
+            address(sUNIT), abi.encodeCall(StakedUnit.withdraw, (40e6, address(minter2), userA)), abi.encode(false)
+        );
+        vm.expectRevert(Minter2.OperationFailed.selector);
+        vm.prank(userA);
+        minter2.redeem(40e6, true, 40e6, deadline, redeemSignature);
+        assertEq(sUNIT.balanceOf(userA), 100e6);
+        assertEq(UNIT.totalSupply(), 100e6);
+        assertEq(jUSDD.balanceOfUnderlying(address(minter2)), 100e18);
+        assertEq(minter2.nonces(userA), 1);
+    }
+
+    function testAdminCallKeepsMinterEntryPointsLockedDuringCallback() public {
+        vm.prank(admin);
+        minter2.executeCall(address(this), 0, abi.encodeCall(this.checkMinterCallback, ()));
+    }
+
+    function checkMinterCallback() external {
+        assertEq(msg.sender, address(minter2));
+        vm.expectRevert(ReentrancyGuardUpgradeable.ReentrancyGuardReentrantCall.selector);
+        minter2.mint(0, false, 0, 0, "");
+        vm.expectRevert(ReentrancyGuardUpgradeable.ReentrancyGuardReentrantCall.selector);
+        minter2.redeem(0, false, 0, 0, "");
     }
 
     function testCumulativeMerkleDropZeroRootReverts() public {
@@ -874,6 +1008,46 @@ contract ForkMainnetTest is Test {
         vm.prank(admin);
         distributor.setMerkleRoot(validRoot);
         assertEq(distributor.merkleRoot(), validRoot);
+    }
+
+    function testRootPublisherCanPublishAndCanBeRevoked() public {
+        bytes32 root = keccak256(abi.encodePacked(userA, uint256(5e6)));
+        bytes memory unauthorized = abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, userB);
+        assertEq(distributor.rootPublisher(), address(0));
+        vm.expectRevert(unauthorized);
+        vm.prank(userB);
+        distributor.setMerkleRoot(root);
+
+        vm.startPrank(admin);
+        UNIT.mint(address(distributor), 5e6);
+        distributor.setRootPublisher(userB);
+        vm.stopPrank();
+
+        ProxyAdmin proxyAdmin = _proxyAdmin(address(distributor));
+        ITransparentUpgradeableProxy proxy = ITransparentUpgradeableProxy(address(distributor));
+        address implementation = _implementation(address(distributor));
+        vm.startPrank(userB);
+        vm.expectRevert(unauthorized);
+        distributor.setRootPublisher(userA);
+        vm.expectRevert(unauthorized);
+        distributor.transferOwnership(userB);
+        vm.expectRevert(unauthorized);
+        proxyAdmin.upgradeAndCall(proxy, implementation, "");
+        vm.expectRevert(CumulativeMerkleDrop.ZeroRoot.selector);
+        distributor.setMerkleRoot(bytes32(0));
+        distributor.setMerkleRoot(root);
+        vm.stopPrank();
+
+        vm.prank(admin);
+        distributor.setRootPublisher(address(0));
+        assertEq(distributor.rootPublisher(), address(0));
+        vm.expectRevert(unauthorized);
+        vm.prank(userB);
+        distributor.setMerkleRoot(keccak256("replacement"));
+
+        distributor.claim(userA, 5e6, root, new bytes32[](0));
+        assertEq(UNIT.balanceOf(userA), 5e6);
+        assertEq(distributor.cumulativeClaimed(userA), 5e6);
     }
 
     function testMultipleSequentialMintsWithoutYield() public {
@@ -915,6 +1089,199 @@ contract ForkMainnetTest is Test {
         vm.expectRevert(Minter2.TransferFeeActive.selector);
         minter2.mint(100e6, false, 0, deadline, abi.encodePacked(r, s, v));
         vm.stopPrank();
+    }
+
+    function testOnlyProxyAdminOwnerCanUpgradeAndTransferUpgradeAuthority() public {
+        ProxyAdmin proxyAdmin = _proxyAdmin(address(UNIT));
+        address next = address(new UnitV2());
+        ITransparentUpgradeableProxy proxy = ITransparentUpgradeableProxy(address(UNIT));
+        assertEq(proxyAdmin.owner(), admin);
+        assertEq(_proxyAdmin(address(sUNIT)).owner(), admin);
+        assertEq(_proxyAdmin(address(minter2)).owner(), admin);
+        assertEq(_proxyAdmin(address(distributor)).owner(), admin);
+
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, userA));
+        vm.prank(userA);
+        proxyAdmin.upgradeAndCall(proxy, next, "");
+
+        // The owner upgrades through ProxyAdmin, and remains a regular caller at the proxy.
+        vm.prank(admin);
+        proxyAdmin.transferOwnership(userB);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, admin));
+        vm.prank(admin);
+        proxyAdmin.upgradeAndCall(proxy, next, "");
+        vm.prank(userB);
+        proxyAdmin.upgradeAndCall(proxy, next, "");
+        assertEq(UnitV2(address(UNIT)).revision(), 2);
+        assertTrue(UNIT.hasRole(UNIT.DEFAULT_ADMIN_ROLE(), admin));
+    }
+
+    function testImplementationsAndProxiesCannotBeReinitialized() public {
+        _assertInitializationLocked(address(UNIT), abi.encodeCall(Unit.initialize, (userA)));
+        _assertInitializationLocked(address(sUNIT), abi.encodeCall(StakedUnit.initialize, (UNIT)));
+        _assertInitializationLocked(
+            address(distributor), abi.encodeCall(CumulativeMerkleDrop.initialize, (userA, UNIT, bytes32(0)))
+        );
+        _assertInitializationLocked(
+            address(minter2),
+            abi.encodeCall(Minter2.initialize, (userA, UNIT, sUNIT, _integrations(minter2.JUSTLEND_DISTRIBUTOR())))
+        );
+    }
+
+    function testUpgradeAndCallRevertsAtomicallyWhenMigrationFails() public {
+        address proxy = address(UNIT);
+        address original = _implementation(proxy);
+        address next = address(new UnitV2());
+        vm.expectRevert(UnitV2.MigrationFailed.selector);
+        _upgrade(proxy, next, abi.encodeCall(UnitV2.migrate, (admin)));
+        assertEq(_implementation(proxy), original);
+
+        bytes memory migration = abi.encodeCall(UnitV2.migrate, (address(_proxyAdmin(proxy))));
+        _upgrade(proxy, next, migration);
+        assertEq(_implementation(proxy), next);
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        _upgrade(proxy, next, migration);
+    }
+
+    function testUpgradeAllProxiesPreservesLiveStateAndUserFlows() public {
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory mintSignature = _permit(minter2.MINT_TYPEHASH(), 100e6, true, 0, deadline);
+        usdt.mint(userA, 100e6);
+        vm.startPrank(userA);
+        usdt.approve(address(minter2), 100e6);
+        minter2.mint(100e6, true, 100e6, deadline, mintSignature);
+        sUNIT.approve(address(minter2), 40e6);
+        vm.stopPrank();
+
+        vm.prank(userA);
+        sUNIT.withdraw(30e6, userA, userA);
+        vm.startPrank(userA);
+        UNIT.transfer(address(distributor), 15e6);
+        UNIT.approve(userB, 3e6);
+        vm.stopPrank();
+
+        bytes32 root = keccak256(abi.encodePacked(userA, uint256(5e6)));
+        vm.startPrank(admin);
+        distributor.setMerkleRoot(root);
+        distributor.setRootPublisher(signer);
+        distributor.transferOwnership(userB);
+        minter2.pause();
+        vm.stopPrank();
+        distributor.claim(userA, 5e6, root, new bytes32[](0));
+
+        bytes memory redeemSignature = _permit(minter2.REDEEM_TYPEHASH(), 40e6, true, 1, deadline);
+        _upgrade(address(UNIT), address(new UnitV2()), "");
+        _upgrade(address(sUNIT), address(new StakedUnitV2()), "");
+        _upgrade(address(distributor), address(new CumulativeMerkleDropV2()), "");
+        _upgrade(address(minter2), address(new Minter2V2()), "");
+
+        assertEq(UnitV2(address(UNIT)).revision(), 2);
+        assertEq(StakedUnitV2(address(sUNIT)).revision(), 2);
+        assertEq(CumulativeMerkleDropV2(address(distributor)).revision(), 2);
+        assertEq(Minter2V2(payable(address(minter2))).revision(), 2);
+        assertEq(UNIT.totalSupply(), 100e6);
+        assertEq(UNIT.balanceOf(userA), 20e6);
+        assertEq(UNIT.allowance(userA, userB), 3e6);
+        assertTrue(UNIT.hasRole(UNIT.MINTER_ROLE(), address(minter2)));
+        assertEq(sUNIT.balanceOf(userA), 70e6);
+        assertEq(sUNIT.allowance(userA, address(minter2)), 40e6);
+        assertEq(UNIT.balanceOf(address(sUNIT)), sUNIT.totalSupply());
+        assertEq(sUNIT.asset(), address(UNIT));
+        assertEq(UNIT.allowance(address(minter2), address(sUNIT)), type(uint256).max);
+        assertEq(jUSDD.balanceOfUnderlying(address(minter2)), 100e18);
+        assertEq(minter2.nonces(userA), 1);
+        assertTrue(minter2.paused());
+        assertTrue(minter2.hasRole(minter2.SIGNER_ROLE(), signer));
+        assertTrue(minter2.hasRole(minter2.DISTRIBUTOR_ROLE(), address(distributor)));
+        (,,,, address verifyingContract,,) = minter2.eip712Domain();
+        assertEq(verifyingContract, address(minter2));
+        assertEq(distributor.owner(), admin);
+        assertEq(distributor.pendingOwner(), userB);
+        assertEq(distributor.rootPublisher(), signer);
+        assertEq(distributor.merkleRoot(), root);
+        assertEq(distributor.cumulativeClaimed(userA), 5e6);
+
+        vm.expectRevert("Nothing to claim");
+        distributor.claim(userA, 5e6, root, new bytes32[](0));
+        bytes32 nextRoot = keccak256(abi.encodePacked(userA, uint256(12e6)));
+        vm.prank(signer);
+        distributor.setMerkleRoot(nextRoot);
+        distributor.claim(userA, 12e6, nextRoot, new bytes32[](0));
+        assertEq(UNIT.balanceOf(userA), 27e6);
+
+        vm.prank(admin);
+        minter2.unpause();
+        vm.prank(userA);
+        minter2.redeem(40e6, true, 40e6, deadline, redeemSignature);
+        assertEq(usdt.balanceOf(userA), 40e6);
+        assertEq(minter2.nonces(userA), 2);
+        assertEq(UNIT.balanceOf(address(sUNIT)), sUNIT.totalSupply());
+        assertEq(jUSDD.balanceOfUnderlying(address(minter2)), 60e18);
+    }
+
+    function _permit(bytes32 typeHash, uint256 amount, bool wrapped, uint256 nonce, uint256 deadline)
+        private
+        view
+        returns (bytes memory)
+    {
+        bytes32 structHash = keccak256(abi.encode(typeHash, userA, amount, wrapped, nonce, deadline));
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _proxyAdmin(address proxy) private view returns (ProxyAdmin) {
+        return ProxyAdmin(address(uint160(uint256(vm.load(proxy, ADMIN_SLOT)))));
+    }
+
+    function _implementation(address proxy) private view returns (address) {
+        return address(uint160(uint256(vm.load(proxy, IMPLEMENTATION_SLOT))));
+    }
+
+    function _upgrade(address proxy, address next, bytes memory data) private {
+        ProxyAdmin proxyAdmin = _proxyAdmin(proxy);
+        vm.prank(admin);
+        proxyAdmin.upgradeAndCall(ITransparentUpgradeableProxy(proxy), next, data);
+    }
+
+    function _assertInitializationLocked(address proxy, bytes memory data) private {
+        address implementation = _implementation(proxy);
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        (bool success,) = implementation.call(data);
+        assertTrue(success);
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        (success,) = proxy.call(data);
+        assertTrue(success);
+    }
+}
+
+contract UnitV2 is Unit {
+    error MigrationFailed();
+
+    function revision() external pure returns (uint256) {
+        return 2;
+    }
+
+    function migrate(address expectedCaller) external reinitializer(2) {
+        if (msg.sender != expectedCaller) revert MigrationFailed();
+    }
+}
+
+contract StakedUnitV2 is StakedUnit {
+    function revision() external pure returns (uint256) {
+        return 2;
+    }
+}
+
+contract CumulativeMerkleDropV2 is CumulativeMerkleDrop {
+    function revision() external pure returns (uint256) {
+        return 2;
+    }
+}
+
+contract Minter2V2 is Minter2 {
+    function revision() external pure returns (uint256) {
+        return 2;
     }
 }
 
