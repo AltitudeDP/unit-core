@@ -25,6 +25,14 @@ jobs:
       - name: Show Forge version
         run: forge --version
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.24.0'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
       - name: Run Forge fmt
         run: forge fmt --check
 
@@ -33,3 +41,6 @@ jobs:
 
       - name: Run Forge tests
         run: forge test -vvv
+
+      - name: Check upgrade release tooling
+        run: npm run test:upgrades

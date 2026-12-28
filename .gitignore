@@ -14,12 +14,6 @@ out/
 # Docs
 docs/
 
-# Local deployment tooling and notes
-/scripts/
-/README*.md
-/package.json
-/package-lock.json
-
 # Dotenv file
 .env
 .env.*
@@ -27,6 +21,5 @@ docs/
 
 .DS_Store
 node_modules/
-deployments/nile.json
-deployments/nile.json.tmp
-deployments/nile-redeem-fix.json*
+deployments/*.json*
+deployments/proxy-builds/

@@ -1,16 +1,26 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity 0.8.27;
 
-import {ERC20, IERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {ERC20Wrapper} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Wrapper.sol";
+import {
+    ERC20WrapperUpgradeable
+} from "@openzeppelin/contracts-upgradeable/token/ERC20/extensions/ERC20WrapperUpgradeable.sol";
 
-contract StakedUnit is ERC20Wrapper {
-    using SafeERC20 for IERC20;
-
+contract StakedUnit is ERC20WrapperUpgradeable {
     error NonTransferable();
+    error InvalidUnderlying();
 
-    constructor(IERC20 underlyingToken) ERC20("Staked unitUSD", "sunitUSD") ERC20Wrapper(underlyingToken) {}
+    /// @custom:oz-upgrades-unsafe-allow constructor
+    constructor() {
+        _disableInitializers();
+    }
+
+    function initialize(IERC20 underlyingToken) external initializer {
+        if (address(underlyingToken).code.length == 0) revert InvalidUnderlying();
+        __ERC20_init("Staked unitUSD", "sunitUSD");
+        __ERC20Wrapper_init(underlyingToken);
+    }
 
     function asset() external view returns (address) {
         return address(underlying());
@@ -21,8 +31,9 @@ contract StakedUnit is ERC20Wrapper {
     }
 
     function withdraw(uint256 amount, address receiver, address owner) external returns (bool) {
-        if (owner != msg.sender) {
-            _spendAllowance(owner, msg.sender, amount);
+        address caller = _msgSender();
+        if (owner != caller) {
+            _spendAllowance(owner, caller, amount);
         }
         _burn(owner, amount);
         SafeERC20.safeTransfer(underlying(), receiver, amount);
